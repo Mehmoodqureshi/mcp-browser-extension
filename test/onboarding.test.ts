@@ -422,10 +422,15 @@ test("calls without a tabId go to the agent's own tab, opened in the background"
   await dispatchToolCall('tab_new', { url: 'https://example.com' });
   assert.deepEqual(calls.pop(), ['tabNew', { url: 'https://example.com', active: false }]);
 
-  // Once the agent's tab is closed, the default falls back to the active tab.
+  // Once the agent's tab is closed, calls without a tabId are refused, never
+  // handed to the person's active tab, and stay refused on the next call too.
   await dispatchToolCall('tab_close', { tabId: AGENT });
-  await dispatchToolCall('get_text', {});
-  assert.deepEqual(calls.pop(), ['getText', undefined]);
+  for (let i = 0; i < 2; i++) {
+    const res = await dispatchToolCall('get_text', {});
+    assert.equal(res.isError, true);
+    assert.match(JSON.stringify(res.content), /tab you were working in was closed/);
+  }
+  assert.equal(calls.length, 0, 'nothing reached the browser');
   resetWorkTab();
   resetManagerForTesting();
 });

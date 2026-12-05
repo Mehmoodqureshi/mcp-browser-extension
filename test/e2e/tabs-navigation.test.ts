@@ -108,10 +108,18 @@ async function settle(url: string, tabId?: string): Promise<void> {
   throw new Error(`tab never settled on ${url} (last saw "${seen}")`);
 }
 
-/** navigate the agent tab, then settle on the destination. */
+/** The agent's current tab, if it has one. */
+async function agentTab(): Promise<string | undefined> {
+  return (await h.json<{ agentTab: string | null }>('chrome_status')).agentTab ?? undefined;
+}
+
+/** Load `url` in the agent's own tab (navigate names it: navigate never
+ *  replaces an open page implicitly), then settle on the destination. With no
+ *  agent tab yet, navigate opens one. Pass tabId to pick another tab. */
 async function go(url: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
-  const nav = await h.json('navigate', { url, ...args });
-  await settle(url, args.tabId as string | undefined);
+  const tabId = 'tabId' in args ? (args.tabId as string | undefined) : await agentTab();
+  const nav = await h.json<Record<string, unknown>>('navigate', { url, ...args, ...(tabId ? { tabId } : {}) });
+  await settle(url, tabId ?? (nav.tabId as string | undefined));
   return nav;
 }
 
@@ -309,23 +317,37 @@ test('tab_close removes the tab and the agent stops sending calls to it', { skip
   await closeAgentTabs();
 });
 
-test("navigate with no agent tab opens one in the background, leaving the person's page alone", { skip }, async () => {
+test("navigate opens a page in a new background tab, or uses the tab it is already open in", { skip }, async () => {
   await personOn('/form');
   resetWorkTab();
   const mine = await activeTabId();
-  const nav = (await go(`${h.base}/`)) as { tabId: string; openedNewTab: boolean };
+  // Not open anywhere: a new background tab, the person's page untouched.
+  const nav = await h.json<{ tabId: string; openedNewTab?: boolean }>('navigate', { url: `${h.base}/links` });
+  await settle(`${h.base}/links`, nav.tabId);
   assert.equal(nav.openedNewTab, true);
   assert.notEqual(rawId(nav.tabId), mine);
   const listed = (await h.json<TabInfo[]>('tabs_list')).find((t) => t.tabId === nav.tabId);
-  assert.equal(listed?.url, `${h.base}/`, 'the new tab is the one that went to the page');
+  assert.equal(listed?.url, `${h.base}/links`, 'the new tab is the one that went to the page');
   assert.equal(listed?.active, false);
   assert.equal(await activeTabId(), mine);
   assert.equal(personUrl(), `${h.base}/form`, "the person's page was not replaced");
 
-  // A second navigate reuses that tab.
-  const next = await go(`${h.base}/links`);
-  assert.equal(next.openedNewTab, undefined);
+  // Another page: another new tab. The agent's first page stays as it was.
+  const other = await h.json<{ tabId: string; openedNewTab?: boolean }>('navigate', { url: `${h.base}/slow` });
+  await settle(`${h.base}/slow`, other.tabId);
+  assert.equal(other.openedNewTab, true);
+  assert.notEqual(other.tabId, nav.tabId);
   assert.equal((await h.json<TabInfo[]>('tabs_list')).find((t) => t.tabId === nav.tabId)?.url, `${h.base}/links`);
+
+  // Already open: that tab is used as it is, no new tab and no reload.
+  const again = await h.json<{ tabId: string; alreadyOpen?: boolean; openedNewTab?: boolean }>('navigate', { url: `${h.base}/links` });
+  assert.equal(again.alreadyOpen, true);
+  assert.equal(again.tabId, nav.tabId);
+  assert.equal(again.openedNewTab, undefined);
+  // The person's own page counts too, and is not replaced.
+  const theirs = await h.json<{ tabId: string; alreadyOpen?: boolean }>('navigate', { url: `${h.base}/form` });
+  assert.equal(theirs.alreadyOpen, true);
+  assert.equal(rawId(theirs.tabId), mine);
   assert.equal(personUrl(), `${h.base}/form`);
   await closeAgentTabs();
 });
@@ -432,9 +454,9 @@ test(
     const got: string[] = [];
     try {
       for (let round = 0; round < 3; round++) {
-        await h.json('tab_new', {});
+        const { tabId } = await h.json<{ tabId: string }>('tab_new', {});
         for (const path of want) {
-          const nav = await h.json<{ url: string }>('navigate', { url: h.base + path });
+          const nav = await h.json<{ url: string }>('navigate', { url: h.base + path, tabId });
           got.push(nav.url.slice(h.base.length));
         }
       }
@@ -674,9 +696,66 @@ test('a whole tabs-and-navigation session never moves the person off their tab',
   assert.equal(await activeTabId(), mine);
   assert.equal(personUrl(), `${h.base}/form`);
 
-  // Once the agent's tab is gone, a read without tabId falls back to the person's page.
+  // Once the agent's tab is gone, a read without tabId is refused rather than
+  // sent to the person's page; naming their tab still reads it.
   await h.json('tab_close', { tabId: a });
-  assert.match((await h.json<{ text: string }>('get_text', {})).text, /Agree/);
+  const refused = await h.call('get_text', {});
+  assert.equal(refused.isError, true);
+  assert.match(textOf(refused), /tab you were working in was closed/);
+  const theirs = (await h.json<TabInfo[]>('tabs_list')).find((t) => t.active);
+  assert.ok(theirs);
+  assert.match((await h.json<{ text: string }>('get_text', { tabId: theirs.tabId })).text, /Agree/);
   assert.equal(await activeTabId(), mine);
+  await closeAgentTabs();
+});
+
+test('navigate never replaces the page in a tab the person had open, even after the agent picked it', { skip }, async () => {
+  await personOn('/form');
+  const theirs = (await h.json<TabInfo[]>('tabs_list')).find((t) => t.active);
+  assert.ok(theirs, 'the person has an active tab');
+  // The agent reads the person's page first ("check my inbox")...
+  await h.json('tab_select', { tabId: theirs.tabId });
+  // ...then is asked to open something else.
+  const nav = await h.json<{ tabId: string; openedNewTab?: boolean }>('navigate', { url: `${h.base}/links` });
+  await settle(`${h.base}/links`, nav.tabId);
+  assert.equal(nav.openedNewTab, true, 'a new background tab was opened for the page');
+  assert.notEqual(nav.tabId, theirs.tabId);
+  assert.equal(personUrl(), `${h.base}/form`, "the person's page was left alone");
+  // Naming the person's tab in the call itself still navigates it.
+  await go(`${h.base}/links`, { tabId: theirs.tabId });
+  assert.equal(personUrl(), `${h.base}/links`);
+  await closeAgentTabs();
+  await personOn('/form');
+});
+
+test("after the agent closes its own tab, calls never fall back to the person's tab", { skip }, async () => {
+  await personOn('/form');
+  const tab = await h.json<{ tabId: string }>('tab_new', {});
+  await h.json('tab_close', { tabId: tab.tabId });
+  for (const [tool, args] of [['get_text', {}], ['click', { selector: 'button' }], ['eval', { expression: 'location.href' }]] as const) {
+    const res = await h.call(tool, args);
+    assert.equal(res.isError, true, `${tool} is refused instead of acting on the person's page`);
+  }
+  const nav = await h.json<{ tabId: string; openedNewTab?: boolean }>('navigate', { url: `${h.base}/links` });
+  await settle(`${h.base}/links`, nav.tabId);
+  assert.equal(nav.openedNewTab, true);
+  assert.equal(personUrl(), `${h.base}/form`, "the person's page was left alone");
+  await closeAgentTabs();
+});
+
+test("after the agent's tab is closed, actions never fall back to the person's tab", { skip }, async () => {
+  await personOn('/form');
+  const tab = await h.json<{ tabId: string }>('tab_new', {});
+  // The person closes the agent's tab themselves.
+  await h.sw.evaluate((i: number) => (globalThis as unknown as { chrome: { tabs: { remove(i: number): Promise<void> } } }).chrome.tabs.remove(i), rawId(tab.tabId));
+  const click = await h.call('click', { selector: 'button' });
+  assert.equal(click.isError, true, "the click is refused instead of landing on the person's page");
+  assert.match(textOf(click), /tab you were working in was closed/);
+  const second = await h.call('get_text', {});
+  assert.equal(second.isError, true, "a second call is refused too, not sent to the person's page");
+  const nav = await h.json<{ tabId: string; openedNewTab?: boolean }>('navigate', { url: `${h.base}/links` });
+  await settle(`${h.base}/links`, nav.tabId);
+  assert.equal(nav.openedNewTab, true, 'navigate opens a fresh background tab');
+  assert.equal(personUrl(), `${h.base}/form`, "the person's page was left alone");
   await closeAgentTabs();
 });

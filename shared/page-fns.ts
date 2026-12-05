@@ -238,6 +238,20 @@ export function pageOp(a: PageOpArgs): unknown {
       case 'click': {
         if (!el) return { found: false };
         el.scrollIntoView({ block: 'center' });
+        // A bare el.click() skips what a real click sends first: menus built on
+        // pointerdown/mousedown (most component libraries) never open, and the
+        // element never takes focus, so a following press() lands elsewhere.
+        const r = el.getBoundingClientRect();
+        const at = { bubbles: true, cancelable: true, composed: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0 };
+        const Pointer = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+        const pointer = { pointerId: 1, pointerType: 'mouse', isPrimary: true };
+        el.dispatchEvent(new Pointer('pointerdown', { ...at, ...pointer, buttons: 1 }));
+        const focusIt = el.dispatchEvent(new MouseEvent('mousedown', { ...at, buttons: 1 }));
+        if (focusIt && el.isConnected && el.matches('input, select, textarea, button, a[href], [tabindex], [contenteditable]:not([contenteditable="false"])')) {
+          (el as HTMLElement).focus({ preventScroll: true });
+        }
+        el.dispatchEvent(new Pointer('pointerup', { ...at, ...pointer, buttons: 0 }));
+        el.dispatchEvent(new MouseEvent('mouseup', { ...at, buttons: 0 }));
         el.click();
         return { found: true };
       }
@@ -332,8 +346,18 @@ export function pageOp(a: PageOpArgs): unknown {
 
       case 'hover': {
         if (!el) return { found: false };
-        el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-        el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+        // Fallback only: the extension moves the real mouse first, which is the
+        // only thing that applies CSS :hover. Send the full event set listeners use.
+        const r = el.getBoundingClientRect();
+        const at = { bubbles: true, cancelable: true, composed: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+        const Pointer = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+        const pointer = { pointerId: 1, pointerType: 'mouse', isPrimary: true };
+        el.dispatchEvent(new Pointer('pointerover', { ...at, ...pointer }));
+        el.dispatchEvent(new Pointer('pointerenter', { ...at, ...pointer, bubbles: false }));
+        el.dispatchEvent(new MouseEvent('mouseover', at));
+        el.dispatchEvent(new MouseEvent('mouseenter', { ...at, bubbles: false }));
+        el.dispatchEvent(new Pointer('pointermove', { ...at, ...pointer }));
+        el.dispatchEvent(new MouseEvent('mousemove', at));
         return { found: true };
       }
 

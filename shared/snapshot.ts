@@ -120,7 +120,9 @@ export function collectSnapshot(interactiveOnly = true, max = 200, locator: Snap
       const t = (el as HTMLInputElement).type;
       if (t === 'checkbox') return 'checkbox';
       if (t === 'radio') return 'radio';
-      if (t === 'button' || t === 'submit') return 'button';
+      if (t === 'button' || t === 'submit' || t === 'reset' || t === 'image') return 'button';
+      // A file input is an upload control (use upload_file), not a text box.
+      if (t === 'file') return 'file';
       return 'textbox';
     }
     return tag;

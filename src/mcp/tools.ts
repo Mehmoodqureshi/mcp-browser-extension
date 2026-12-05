@@ -149,7 +149,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   { name: 'tab_new', description: "Open a NEW tab (optionally at a URL) in the background, leaving the user's tab alone; it becomes the agent's tab, where calls without tabId go. Pass active:true to show it to the user.", inputSchema: { url: z.string().optional(), active: z.boolean().optional() } },
   { name: 'tab_close', description: 'Close a tab by tabId.', inputSchema: { tabId: z.string() } },
 
-  { name: 'navigate', description: "Navigate the agent's tab to a URL, replacing its page. With no agent's tab yet it opens one in the background: the user's own tab is only navigated when you pass its tabId.", inputSchema: { url: z.string(), tabId: tabIdField, waitUntil: waitUntilField, failOnAuthWall: authWallField } },
+  { name: 'navigate', description: "Open a URL. If that page (for a home page, that site) is already open in a tab, uses that tab; else opens a new background tab. Pass tabId to load it in that tab.", inputSchema: { url: z.string(), tabId: tabIdField, waitUntil: waitUntilField, failOnAuthWall: authWallField } },
   { name: 'back', description: 'Go back in history.', inputSchema: { tabId: tabIdField, failOnAuthWall: authWallField } },
   { name: 'forward', description: 'Go forward in history.', inputSchema: { tabId: tabIdField, failOnAuthWall: authWallField } },
   { name: 'reload', description: 'Reload the active (or given) tab.', inputSchema: { tabId: tabIdField, waitUntil: waitUntilField, failOnAuthWall: authWallField } },
@@ -545,10 +545,15 @@ async function gatedUrl(ex: Executor, tabId?: string): Promise<string> {
     throw new ExecutorError('TAB_NOT_FOUND', `${GATE_CONTEXT}: the browser reports no open tabs`);
   }
   // The agent's tab was closed (by the person, say) and this call only reached
-  // it by default: forget it, and act on the active tab as before.
+  // it by default. Never fall back to the tab the person is on: that is their
+  // page (their inbox, say), not ours to click or type in.
+  // Keep pointing at the closed tab, so the NEXT call is refused too, until the
+  // agent opens or picks another (tab_new, navigate, tab_select).
   if (tabId && tabId === workTab && !tabs.some((t) => t.tabId === tabId)) {
-    workTab = null;
-    tabId = undefined;
+    workTabClosed = true;
+    throw new ExecutorError('TAB_NOT_FOUND',
+      'The tab you were working in was closed. Open a new one with tab_new (or navigate, which opens one in the background), ' +
+      'or pass a tabId from tabs_list to act on a specific tab.');
   }
   const target = tabId ? tabs.find((t) => t.tabId === tabId) : tabs.find((t) => t.active);
   if (!target) {
@@ -616,10 +621,32 @@ async function gate(ctx: ToolCtx, method: WireMethod, opts: { url?: string; tabI
  * one; until then, reads still see the person's active tab ("look at this page").
  */
 let workTab: string | null = null;
+/** True once the agent's tab has closed: workTab still names it, so calls
+ *  without a tabId are refused rather than reaching the person's tab. */
+let workTabClosed = false;
+function setWorkTab(id: string | null): void {
+  workTab = id;
+  workTabClosed = false;
+}
+
+/** An open tab already showing `url`: the same page (the #fragment ignored),
+ *  or, when `url` is a site's home page, any tab on that site. */
+export function findOpenPage<T extends { url: string }>(tabs: T[], url: string): T | undefined {
+  let want: URL;
+  try { want = new URL(url); } catch { return undefined; }
+  const host = (h: string): string => h.replace(/^www\./i, '').toLowerCase();
+  const path = (u: URL): string => u.pathname.replace(/\/+$/, '') || '/';
+  const parsed = tabs.flatMap((t) => { try { return [{ t, u: new URL(t.url) }]; } catch { return []; } });
+  const same = parsed.find(({ u }) => u.protocol === want.protocol && host(u.host) === host(want.host)
+    && path(u) === path(want) && u.search === want.search);
+  if (same) return same.t;
+  const home = path(want) === '/' && want.search === '';
+  return home ? parsed.find(({ u }) => host(u.host) === host(want.host))?.t : undefined;
+}
 
 /** Test seam, and what a profile switch does: forget the agent's tab. */
 export function resetWorkTab(): void {
-  workTab = null;
+  setWorkTab(null);
 }
 
 /** The tab a call acts on: the one it names, else the agent's tab, else (undefined) the active tab. */
@@ -849,12 +876,12 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     // Showing the tab pulls the person off whatever they are doing, so only on request.
     if (optionalBoolean(a, 'show') === true) {
       const tab = await ctx.ex.tabSelect(id);
-      workTab = tab.tabId; // an explicit pick: later calls follow it
+      setWorkTab(tab.tabId); // an explicit pick: later calls follow it
       return jsonResult(tab);
     }
     const tab = (await ctx.ex.tabsList()).find((t) => t.tabId === id);
     if (!tab) throw new McpToolError(`no open tab with tabId ${id}; call tabs_list for the current ids`);
-    workTab = tab.tabId; // an explicit pick: later calls follow it
+    setWorkTab(tab.tabId); // an explicit pick: later calls follow it
     return jsonResult({ ...tab, shown: false });
   },
   tab_new: async (a, ctx) => {
@@ -864,32 +891,46 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     if (url !== undefined) await gate(ctx, 'navigate', { url });
     // Background unless asked: focusing it would pull the person off their tab.
     const tab = await ctx.ex.tabNew(url, { active: optionalBoolean(a, 'active') ?? false });
-    workTab = tab.tabId;
+    setWorkTab(tab.tabId);
     return jsonResult(tab);
   },
   tab_close: async (a, ctx) => {
     await gate(ctx, 'tab_close');
     const id = requireString(a, 'tabId');
     const res = await ctx.ex.tabClose(id);
-    if (workTab === id) workTab = null;
+    if (workTab === id) workTabClosed = true;
+    // Closing the agent's own tab does not hand later calls to the person's
+    // active tab: they stay aimed at the closed one and are refused until the
+    // agent opens or picks another.
     return jsonResult(res);
   },
 
   navigate: async (a, ctx) => {
     const url = requireString(a, 'url');
     await gate(ctx, 'navigate', { url });
-    // No tab named and none of our own yet: open one in the background rather
-    // than replace the page the person is looking at.
-    let opened = false;
-    if (!tabId(a)) {
-      await gate(ctx, 'tab_new');
-      workTab = (await ctx.ex.tabNew(undefined, { active: false })).tabId;
-      opened = true;
+    // A tab named in the call: the person (or agent) chose it, so load it there.
+    // Otherwise never replace a page that is already open, the agent's own
+    // included: if this page is already open in some tab, use that tab as it
+    // is; if not, open it in a new background tab.
+    let extra: Record<string, unknown> = {};
+    let nav: Record<string, unknown>;
+    if (optionalString(a, 'tabId')) {
+      nav = { ...(await ctx.ex.navigate({ url, tabId: tabId(a), waitUntil: waitUntil(a) })) };
+    } else {
+      const open = findOpenPage(await ctx.ex.tabsList(), url);
+      if (open) {
+        setWorkTab(open.tabId);
+        nav = { url: open.url, title: open.title };
+        extra = { tabId: open.tabId, alreadyOpen: true };
+      } else {
+        await gate(ctx, 'tab_new');
+        const opened = (await ctx.ex.tabNew(undefined, { active: false })).tabId;
+        setWorkTab(opened);
+        nav = { ...(await ctx.ex.navigate({ url, tabId: opened, waitUntil: waitUntil(a) })) };
+        extra = { tabId: opened, openedNewTab: true };
+      }
     }
-    const nav = {
-      ...(await ctx.ex.navigate({ url, tabId: tabId(a), waitUntil: waitUntil(a) })),
-      ...(opened ? { tabId: workTab, openedNewTab: true } : {}),
-    };
+    nav = { ...nav, ...extra };
     if (!authGuardOn(a, ctx.policy)) return jsonResult(nav);
     // Guard on: the check costs one snapshot round-trip after the navigation.
     const snap = await ctx.ex.snapshot({ tabId: tabId(a), interactiveOnly: true, max: 200 });
@@ -1377,7 +1418,7 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     const ext = profileBridge?.extensionInfo(active);
     const tip = profileBridge?.extensionUpdateTip(active);
     const extension = ext ? { extension: { ...ext, ...(tip ? { updateTip: tip } : {}) } } : {};
-    const agentTab = { agentTab: workTab };
+    const agentTab = { agentTab: workTabClosed ? null : workTab };
     try {
       const ex = await getManager().ensureReady();
       return jsonResult({ ...ex.status(), ...agentTab, ...profiles, ...extension, ...pairing, ...sites, ...capabilities });
@@ -1413,7 +1454,7 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
     // different browser entirely — keeping the old tree would diff a page
     // against one from another machine.
     resetSnapshots();
-    workTab = null; // a tab id from another browser means nothing here
+    setWorkTab(null); // a tab id from another browser means nothing here
     return jsonResult(workspaceView(switchWorkspace({ profile: requireString(a, 'name') })));
   },
   profile_rename: async (a) => {

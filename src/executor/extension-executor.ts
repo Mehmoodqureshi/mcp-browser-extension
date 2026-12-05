@@ -8,6 +8,8 @@
  * produced by the extension router (validated there).
  */
 
+import { readFileSync, statSync } from 'node:fs';
+import { basename } from 'node:path';
 import {
   type ActionOk,
   type BackendKind,
@@ -350,7 +352,11 @@ export class ExtensionExecutor implements Executor {
   }
 
   async uploadFile(t: Target, files: string[], opts?: { tabId?: TabId }): Promise<ActionOk> {
-    return (await this.send('upload_file', { ...targetParams(t), files }, { tabId: opts?.tabId })) as ActionOk;
+    // Chrome only lets an extension attach a file by path when the person has
+    // switched on "Allow access to file URLs" for it. Send small files' bytes
+    // too, so the extension can attach them without that setting.
+    const fileData = readUploadData(files);
+    return (await this.send('upload_file', { ...targetParams(t), files, ...(fileData ? { fileData } : {}) }, { tabId: opts?.tabId })) as ActionOk;
   }
 
   // -- optional capabilities ----------------------------------------------
@@ -419,5 +425,35 @@ export class ExtensionExecutor implements Executor {
       // A large page can take a while through Chrome's print pipeline.
       { tabId: opts?.tabId, timeoutMs: 60_000 },
     )) as PdfResult;
+  }
+}
+
+/** Largest total upload sent as bytes; bigger uploads need Chrome's file access. */
+export const UPLOAD_DATA_MAX_BYTES = 2.5 * 1024 * 1024;
+
+const UPLOAD_TYPES: Record<string, string> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
+  pdf: 'application/pdf', txt: 'text/plain', csv: 'text/csv', json: 'application/json', html: 'text/html',
+  mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mp3: 'audio/mpeg', wav: 'audio/wav', zip: 'application/zip',
+  doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+};
+
+/** The files' names, types and Base64 bytes, or undefined when any is unreadable or the total is too large. */
+export function readUploadData(files: string[]): Array<{ name: string; type: string; data: string }> | undefined {
+  try {
+    let total = 0;
+    const out: Array<{ name: string; type: string; data: string }> = [];
+    for (const f of files) {
+      const size = statSync(f).size;
+      total += size;
+      if (total > UPLOAD_DATA_MAX_BYTES) return undefined;
+      const name = basename(f);
+      const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : '';
+      out.push({ name, type: UPLOAD_TYPES[ext] ?? '', data: readFileSync(f).toString('base64') });
+    }
+    return out;
+  } catch {
+    return undefined;
   }
 }

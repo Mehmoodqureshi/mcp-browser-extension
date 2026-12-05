@@ -25,7 +25,7 @@ import {
 import { ExecutorError } from '../src/executor/types';
 import { PROTOCOL_VERSION, DEFAULT_WS_PORT, WIRE_METHODS } from '../shared/protocol';
 import { parseArgs } from '../src/config';
-import { dispatchToolCall, resetRateLimiter } from '../src/mcp/tools';
+import { dispatchToolCall, resetRateLimiter, resetWorkTab } from '../src/mcp/tools';
 import { initTelemetry, stopTelemetry } from '../src/telemetry';
 import { configureManager, resetManagerForTesting } from '../src/executor/manager';
 import { StubExecutor, type StubOptions } from '../src/executor/stub-executor';
@@ -139,6 +139,7 @@ after(() => resetManagerForTesting());
 function configure(stub: StubOptions): StubExecutor {
   resetManagerForTesting();
   resetRateLimiter();
+  resetWorkTab(); // each case gets a fresh browser: no agent's tab from an earlier one
   const ex = new StubExecutor(stub);
   configureManager({
     policy: resolvePolicy({ allowDomains: ['example.com'], enableMutations: true }),

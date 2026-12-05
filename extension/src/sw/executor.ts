@@ -21,7 +21,7 @@ import {
 } from '../../../shared/protocol';
 import { evaluatePolicy, isDomainAllowed, hostOf } from '../../../shared/policy';
 import { runFillFields } from '../../../shared/fill-form';
-import { sanitizeDownloadName } from '../../../shared/download';
+import { inferDownloadName, sanitizeDownloadName } from '../../../shared/download';
 import { collectSnapshot } from '../../../shared/snapshot';
 import { pageOp, READ_WAIT_MS, type PageOpArgs } from '../../../shared/page-fns';
 import { OBSERVER_GLOBAL, readObservers } from '../../../shared/observers';
@@ -30,6 +30,7 @@ import {
   DEFAULT_SCREENSHOT_FORMAT,
   DEFAULT_SCREENSHOT_SCALE,
   planScreenshot,
+  MAX_CAPTURE_PX,
   type ElementRect,
   type PageDims,
   type ScreenshotFormat,
@@ -450,7 +451,11 @@ async function waitForSelector(tabId: number, selector: string, frameIds: FrameI
  * screenshot → click → screenshot loop would pay that three times. Within the
  * grace window the next op reuses the session; after it the bar clears.
  */
-const DEBUGGER_GRACE_MS = 1_500;
+// Chrome shows its "started debugging this browser" bar while attached, and the
+// page shifts each time it comes and goes. An agent's steps are often seconds
+// apart, so a short grace made the bar (and the page) jump on nearly every
+// action. Stay attached through a working session instead.
+const DEBUGGER_GRACE_MS = 60_000;
 
 /** Live debugger sessions keyed by tab, each with its pending detach timer. */
 const dbgSessions = new Map<number, { detachTimer: ReturnType<typeof setTimeout> | null }>();
@@ -490,6 +495,81 @@ async function ensureAttached(tabId: number): Promise<void> {
 
 const DETACHED_RE = /not attached|no target with given id|detached/i;
 
+/** Chrome refuses chrome.debugger on a tab that holds another extension's page. */
+const FOREIGN_EXTENSION_RE = /chrome-extension:\/\/ URL of different extension/i;
+
+/** Password managers (iCloud Passwords, 1Password, LastPass, Bitwarden...) and
+ *  writing tools put their own chrome-extension:// iframes into pages, often
+ *  inside shadow roots, the moment a login field gets focus. While one is in the
+ *  page Chrome refuses chrome.debugger, which every trusted click, type, upload,
+ *  draw, screenshot and PDF needs. Those overlays are transient (the extension
+ *  re-creates them on the next focus), so remove them and attach again.
+ *  Returns the ids of the extensions whose frames were removed. */
+async function removeForeignExtensionFrames(tabId: number): Promise<string[]> {
+  let results: chrome.scripting.InjectionResult<unknown>[] = [];
+  try {
+    results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: (ownId: string) => {
+        const removed: string[] = [];
+        const open = (globalThis as unknown as { chrome?: { dom?: { openOrClosedShadowRoot?: (el: HTMLElement) => ShadowRoot | null } } })
+          .chrome?.dom?.openOrClosedShadowRoot;
+        const shadowOf = (el: Element): ShadowRoot | null => {
+          try { return (open && el instanceof HTMLElement ? open(el) : null) ?? el.shadowRoot; } catch { return el.shadowRoot; }
+        };
+        const walk = (root: Document | ShadowRoot): void => {
+          for (const el of Array.from(root.querySelectorAll('*'))) {
+            const tag = el.tagName;
+            if (tag === 'IFRAME' || tag === 'EMBED' || tag === 'OBJECT' || tag === 'FRAME') {
+              const src = el.getAttribute('src') ?? el.getAttribute('data') ?? '';
+              const match = /^chrome-extension:\/\/([a-p]{32})\//.exec(src);
+              if (match && match[1] !== ownId) {
+                removed.push(match[1]);
+                el.remove();
+                continue;
+              }
+            }
+            const inner = shadowOf(el);
+            if (inner) walk(inner);
+          }
+        };
+        walk(document);
+        return removed;
+      },
+      args: [chrome.runtime.id],
+    });
+  } catch {
+    return [];
+  }
+  return [...new Set(results.flatMap((r) => (Array.isArray(r.result) ? (r.result as string[]) : [])))];
+}
+
+function foreignExtensionError(ids: string[]): CmdError {
+  const who = ids.length ? `another Chrome extension (${ids.join(', ')})` : 'another Chrome extension';
+  return new CmdError('TARGET_GONE',
+    `Chrome blocks this action because ${who} has put its own frame into this page - usually a password ` +
+    'manager\'s autofill box (iCloud Passwords, 1Password, LastPass, Bitwarden). Close that box (press Escape or ' +
+    'click elsewhere on the page) or turn that extension off for this site, then retry.');
+}
+
+/** Attach, clearing another extension's injected frames once if Chrome refuses. */
+async function attachPastForeignFrames(tabId: number): Promise<void> {
+  try {
+    await ensureAttached(tabId);
+    return;
+  } catch (err) {
+    if (!FOREIGN_EXTENSION_RE.test(String((err as Error)?.message ?? err))) throw err;
+  }
+  const removed = await removeForeignExtensionFrames(tabId);
+  if (removed.length === 0) throw foreignExtensionError([]);
+  try {
+    await ensureAttached(tabId);
+  } catch (err) {
+    if (FOREIGN_EXTENSION_RE.test(String((err as Error)?.message ?? err))) throw foreignExtensionError(removed);
+    throw err;
+  }
+}
+
 /** Longest one debugger op may hold its tab's lock. Chrome can leave a command
  *  unanswered (a background tab that is not painting, a page stuck behind
  *  alert()), and an unbounded wait would queue every later trusted click, type
@@ -527,6 +607,46 @@ const UPLOAD_FILE_ACCESS_MESSAGE =
   'Chrome blocked attaching the file because file access is off for MCP Browser Extension. ' +
   'Open chrome://extensions, click Details on MCP Browser Extension, switch on "Allow access to file URLs", then retry.';
 
+type UploadData = Array<{ name: string; type: string; data: string }>;
+
+function parseUploadData(raw: unknown): UploadData | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const ok = raw.every((f) => f && typeof f === 'object'
+    && typeof (f as { name?: unknown }).name === 'string'
+    && typeof (f as { type?: unknown }).type === 'string'
+    && typeof (f as { data?: unknown }).data === 'string');
+  return ok ? (raw as UploadData) : null;
+}
+
+/** Put files on a file <input> from their bytes (no file-URL access needed). */
+async function attachUploadData(tabId: number, selector: string, files: UploadData): Promise<void> {
+  // Same website check the debugger route makes before touching the page.
+  await requireSitePermission((await chrome.tabs.get(tabId)).url ?? '', tabId);
+  const [res] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: (sel: string, list: UploadData) => {
+      const input = document.querySelector(sel);
+      if (!(input instanceof HTMLInputElement) || input.type !== 'file') return 'not-file-input';
+      const dt = new DataTransfer();
+      for (const f of list) {
+        const bin = atob(f.data);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        dt.items.add(new File([bytes], f.name, { type: f.type }));
+      }
+      input.files = dt.files;
+      input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      return 'ok';
+    },
+    args: [selector, files],
+  });
+  if (res?.result === 'not-file-input') {
+    throw new CmdError('BAD_ARGS', `"${selector}" is not a file input; target the <input type="file"> (snapshot lists it with role "file")`);
+  }
+  if (res?.result !== 'ok') throw new CmdError('TARGET_GONE', 'the page did not accept the file');
+}
+
 /** Run one op against an attached debugger, reusing a session that is still
  *  inside its grace window. Serialized per tab: a second attach on the same tab
  *  throws, and one op's detach would yank the debugger from a concurrent op.
@@ -543,13 +663,16 @@ async function withDebugger<T>(
     const target: chrome.debugger.Debuggee = { tabId };
     const once = async (): Promise<T> => {
       await requireSitePermission((await chrome.tabs.get(tabId)).url ?? '', tabId);
-      await ensureAttached(tabId);
+      await attachPastForeignFrames(tabId);
       return fn(target);
     };
     try {
       return await withDeadline(tabId, once(), timeoutMs);
     } catch (err) {
       if (err instanceof CmdError && err.code === 'TIMEOUT') throw err;
+      // A password manager's frame that appeared mid-operation: the op may have
+      // half-run (some keystrokes typed), so do not repeat it; explain instead.
+      if (FOREIGN_EXTENSION_RE.test(String((err as Error)?.message ?? err))) throw foreignExtensionError([]);
       if (!retryDetached || !DETACHED_RE.test(String((err as Error)?.message ?? err))) throw err;
       forgetDebugger(tabId);
       return await withDeadline(tabId, once(), timeoutMs);
@@ -597,6 +720,68 @@ async function trustedType(
       type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r', unmodifiedText: '\r',
     });
     await chrome.debugger.sendCommand(t, 'Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+  });
+  return true;
+}
+
+/** Move the real mouse onto the element's center: the only way CSS :hover
+ *  menus and tooltips open. Same coordinate rules as trustedClick. */
+async function trustedHover(tabId: number, selector: string, frameIds: FrameIds): Promise<'ok' | 'missing' | 'inexact'> {
+  const pt = await execOp(tabId, withWait({ op: 'point', selector }), frameIds);
+  if (!pt.found) return 'missing';
+  if (pt.exact === false) return 'inexact';
+  await withDebugger(tabId, async (t) => {
+    await chrome.debugger.sendCommand(t, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x as number, y: pt.y as number, button: 'none', buttons: 0 });
+  });
+  return 'ok';
+}
+
+const KEY_CODES: Record<string, { code: string; keyCode: number; text?: string }> = {
+  Enter: { code: 'Enter', keyCode: 13, text: '\r' }, Tab: { code: 'Tab', keyCode: 9 }, Escape: { code: 'Escape', keyCode: 27 },
+  Backspace: { code: 'Backspace', keyCode: 8 }, Delete: { code: 'Delete', keyCode: 46 }, ' ': { code: 'Space', keyCode: 32, text: ' ' },
+  ArrowUp: { code: 'ArrowUp', keyCode: 38 }, ArrowDown: { code: 'ArrowDown', keyCode: 40 },
+  ArrowLeft: { code: 'ArrowLeft', keyCode: 37 }, ArrowRight: { code: 'ArrowRight', keyCode: 39 },
+  Home: { code: 'Home', keyCode: 36 }, End: { code: 'End', keyCode: 35 }, PageUp: { code: 'PageUp', keyCode: 33 }, PageDown: { code: 'PageDown', keyCode: 34 },
+};
+const KEY_ALIASES: Record<string, string> = { esc: 'Escape', return: 'Enter', space: ' ', spacebar: ' ', del: 'Delete', up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight' };
+
+/** Describe `key` for CDP Input.dispatchKeyEvent, or null when it is not a key we can map. */
+export function cdpKey(key: string, mods: string[]): { key: string; code: string; keyCode: number; text?: string; modifiers: number } | null {
+  const has = (...names: string[]): boolean => names.some((n) => mods.includes(n));
+  const modifiers = (has('alt', 'option') ? 1 : 0) | (has('control', 'ctrl') ? 2 : 0) | (has('meta', 'cmd', 'command') ? 4 : 0) | (has('shift') ? 8 : 0);
+  const chord = (modifiers & 7) !== 0; // alt/ctrl/meta: a shortcut, not text
+  const named = KEY_ALIASES[key.toLowerCase()] ?? Object.keys(KEY_CODES).find((k) => k.toLowerCase() === key.toLowerCase());
+  if (named) {
+    const d = KEY_CODES[named];
+    return { key: named, code: d.code, keyCode: d.keyCode, ...(d.text && !chord ? { text: d.text } : {}), modifiers };
+  }
+  const fn = /^f([1-9]|1[0-2])$/i.exec(key);
+  if (fn) return { key: key.toUpperCase(), code: key.toUpperCase(), keyCode: 111 + Number(fn[1]), modifiers };
+  if ([...key].length !== 1) return null;
+  const upper = key.toUpperCase();
+  const letter = /^[A-Z]$/.test(upper);
+  const digit = /^[0-9]$/.test(key);
+  // Shift+letter types the capital; in a shortcut (Ctrl/Alt/Meta) keep the key as given.
+  const shown = letter && (modifiers & 8) && !chord ? upper : key;
+  return {
+    key: shown,
+    code: letter ? `Key${upper}` : digit ? `Digit${key}` : '',
+    keyCode: letter || digit ? upper.charCodeAt(0) : 0,
+    ...(chord ? {} : { text: shown }),
+    modifiers,
+  };
+}
+
+/** A real key press via CDP. Returns false when the key cannot be mapped. */
+async function trustedPress(tabId: number, key: string, mods: string[]): Promise<boolean> {
+  const d = cdpKey(key, mods);
+  if (!d) return false;
+  await withDebugger(tabId, async (t) => {
+    const base = { key: d.key, code: d.code, windowsVirtualKeyCode: d.keyCode, modifiers: d.modifiers };
+    await chrome.debugger.sendCommand(t, 'Input.dispatchKeyEvent', d.text
+      ? { type: 'keyDown', ...base, text: d.text, unmodifiedText: d.text }
+      : { type: 'rawKeyDown', ...base });
+    await chrome.debugger.sendCommand(t, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base });
   });
   return true;
 }
@@ -672,6 +857,14 @@ async function screenshotViaDebugger(
   if (!measured) throw new CmdError('CDP_ERROR', 'could not read page dimensions');
   if (selector && measured.missing) throw new CmdError('SELECTOR_NOT_FOUND', `no element for selector: ${selector}`);
 
+  // The tab the person is looking at: never ask Chrome to clip, scale or
+  // capture beyond the viewport there. Each of those re-lays the page out at
+  // another size for the capture, which shows as the page jumping, and on
+  // scaled Windows displays can leave it drawn small in a corner afterwards.
+  if (await chrome.tabs.get(tabId).then((t) => t.active === true, () => false)) {
+    return screenshotAsShown(tabId, measured, fullPage, enc);
+  }
+
   const plan = planScreenshot(measured.dims, { fullPage, element: measured.element, scale: enc.scale });
   const params: Record<string, unknown> = {
     format: enc.format,
@@ -690,11 +883,17 @@ async function screenshotViaDebugger(
     const d = measured.dims;
     params.clip = { x: d.scrollX ?? 0, y: d.scrollY ?? 0, width: d.w, height: d.h, scale: 1 / (d.dpr && d.dpr > 0 ? d.dpr : 1) };
   }
+  // Background tab (nobody sees it): it needs this to paint at all.
   params.captureBeyondViewport = true;
 
   const data = await withDebugger(tabId, async (target) => {
-    const res = (await chrome.debugger.sendCommand(target, 'Page.captureScreenshot', params)) as { data?: string };
-    return res.data ?? '';
+    try {
+      const res = (await chrome.debugger.sendCommand(target, 'Page.captureScreenshot', params)) as { data?: string };
+      return res.data ?? '';
+    } finally {
+      // Safety net: never leave a capture-time size override on the page.
+      await chrome.debugger.sendCommand(target, 'Emulation.clearDeviceMetricsOverride').catch(() => undefined);
+    }
   });
 
   return {
@@ -737,6 +936,134 @@ async function waitForSettled(tabId: number, quietMs = 0): Promise<void> {
 async function pageMoved(tabId: number, url: string | undefined): Promise<boolean> {
   const t = await chrome.tabs.get(tabId).catch(() => null);
   return !!t && (t.status === 'loading' || t.url !== url);
+}
+
+/** Marks pinned elements hidden during a joined capture, holding their old inline visibility. */
+const PINNED_ATTR = 'data-mbe-pinned-visibility';
+
+/** Waits for two painted frames (or 300 ms in a tab that is not painting). */
+const NEXT_PAINT = 'new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(() => r(1))); setTimeout(() => r(0), 300); })';
+
+async function canvasBase64(canvas: OffscreenCanvas, enc: ShotEncoding): Promise<string> {
+  const blob = await canvas.convertToBlob(
+    enc.format === 'jpeg' ? { type: 'image/jpeg', quality: enc.quality / 100 } : { type: 'image/png' },
+  );
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+/**
+ * Screenshot of the tab the person is looking at, taken exactly as it is on
+ * screen: a plain Page.captureScreenshot (no clip, no scale, no capture beyond
+ * the viewport), so Chrome never changes the page's size to take it. Cropping,
+ * scaling and joining happen here on a canvas. An element is cut out of the
+ * viewport it was scrolled into; a full page is joined from one capture per
+ * screen, and the scroll position is put back afterwards.
+ */
+async function screenshotAsShown(
+  tabId: number,
+  measured: { dims: PageDims; element: ElementRect | null },
+  fullPage: boolean,
+  enc: ShotEncoding,
+): Promise<Record<string, unknown>> {
+  const scale = enc.scale ?? DEFAULT_SCREENSHOT_SCALE;
+  // Attach first: Chrome's "started debugging" bar can appear now and shorten
+  // the viewport, so measure it after that, not before.
+  await withDebugger(tabId, async () => undefined);
+  const view = (await execInTab(tabId, () => ({ w: window.innerWidth, h: window.innerHeight }), [])) as { w: number; h: number } | undefined;
+  const d = { ...measured.dims, ...(view && view.w > 0 && view.h > 0 ? view : {}) };
+  // Where the person was before measuring scrolled an element into view.
+  const home = { x: measured.dims.scrollX ?? 0, y: measured.dims.scrollY ?? 0 };
+  const readScroll = async (): Promise<{ x: number; y: number }> =>
+    ((await execInTab(tabId, () => ({ x: window.scrollX, y: window.scrollY }), [])) as { x: number; y: number } | undefined) ?? { x: 0, y: 0 };
+  const grab = async (): Promise<ImageBitmap> => {
+    const data = await withDebugger(tabId, async (t) => {
+      await chrome.debugger.sendCommand(t, 'Runtime.evaluate', { expression: NEXT_PAINT, awaitPromise: true }).catch(() => undefined);
+      const res = (await chrome.debugger.sendCommand(t, 'Page.captureScreenshot', { format: 'png' })) as { data?: string };
+      return res.data ?? '';
+    });
+    const bin = atob(data);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+  };
+
+  const start = await readScroll();
+  const el = measured.element;
+  const fullH = Math.max(d.fullH, d.h);
+  const region = el
+    ? { x: el.x, y: el.y, w: el.w, h: Math.min(el.h, MAX_CAPTURE_PX) }
+    : fullPage
+      ? { x: start.x, y: 0, w: d.w, h: Math.min(fullH, MAX_CAPTURE_PX) }
+      : { x: start.x, y: start.y, w: d.w, h: d.h };
+  const realH = el ? el.h : fullPage ? fullH : d.h;
+  const outW = Math.max(1, Math.round(region.w * scale));
+  const outH = Math.max(1, Math.round(region.h * scale));
+  const canvas = new OffscreenCanvas(outW, outH);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new CmdError('CDP_ERROR', 'could not prepare the screenshot image');
+
+  const moves = !!el || fullPage;
+  let hidPinned = false;
+  try {
+    let top = region.y;
+    const end = region.y + region.h;
+    for (let step = 0; top < end && step < 400; step++) {
+      if (moves) await execInTab(tabId, (x, y) => window.scrollTo(x as number, y as number), [start.x, top]);
+      const at = moves ? await readScroll() : start;
+      const bmp = await grab();
+      const k = bmp.width / Math.max(1, d.w); // device pixels per CSS pixel
+      const from = Math.max(top, at.y);
+      const to = Math.min(end, at.y + d.h);
+      if (to <= from) break;
+      ctx.drawImage(
+        bmp,
+        (region.x - at.x) * k, (from - at.y) * k, region.w * k, (to - from) * k,
+        0, (from - region.y) * scale, region.w * scale, (to - from) * scale,
+      );
+      bmp.close();
+      top = to;
+      if (!moves) break;
+      // Headers and side panels pinned with position:fixed/sticky would repeat
+      // in every screen of the joined image: show them once, at the top.
+      if (step === 0 && top < end) {
+        await execInTab(tabId, (attr) => {
+          for (const node of Array.from(document.querySelectorAll('body *'))) {
+            const pos = getComputedStyle(node).position;
+            if ((pos === 'fixed' || pos === 'sticky') && node instanceof HTMLElement) {
+              node.setAttribute(attr as string, node.style.getPropertyValue('visibility') + '|' + node.style.getPropertyPriority('visibility'));
+              node.style.setProperty('visibility', 'hidden', 'important');
+            }
+          }
+        }, [PINNED_ATTR]).catch(() => undefined);
+        hidPinned = true;
+      }
+    }
+  } finally {
+    if (hidPinned) {
+      await execInTab(tabId, (attr) => {
+        for (const node of Array.from(document.querySelectorAll(`[${attr as string}]`))) {
+          if (!(node instanceof HTMLElement)) continue;
+          const [value, priority] = (node.getAttribute(attr as string) ?? '|').split('|');
+          if (value) node.style.setProperty('visibility', value, priority);
+          else node.style.removeProperty('visibility');
+          node.removeAttribute(attr as string);
+        }
+      }, [PINNED_ATTR]).catch(() => undefined);
+    }
+    if (moves) await execInTab(tabId, (x, y) => window.scrollTo(x as number, y as number), [home.x, home.y]).catch(() => undefined);
+  }
+
+  return {
+    dataBase64: await canvasBase64(canvas, enc),
+    mimeType: enc.format === 'jpeg' ? 'image/jpeg' : 'image/png',
+    width: Math.round(region.w),
+    height: Math.round(region.h),
+    truncated: realH > region.h,
+    fullHeight: el || fullPage ? Math.round(realH) : undefined,
+  };
 }
 
 /** Resize a captureVisibleTab image (device pixels) to the requested size. */
@@ -1330,6 +1657,13 @@ export class ChromeExecutor {
         const id = await targetTab(cmd);
         const key = String(cmd.params.key ?? '');
         const modifiers = Array.isArray(cmd.params.modifiers) ? cmd.params.modifiers.map((m) => String(m).toLowerCase()) : [];
+        // Real key input first: pages ignore synthetic keys for Enter-to-submit,
+        // Tab focus moves and typing. The synthetic events stay as a fallback.
+        try {
+          if (await trustedPress(id, key, modifiers)) return { ok: true };
+        } catch (err) {
+          if (err instanceof CmdError && (err.code === 'POLICY_DENIED' || err.code === 'TIMEOUT')) throw err;
+        }
         await execInTab(
           id,
           (k, mods) => {
@@ -1355,9 +1689,16 @@ export class ChromeExecutor {
         const id = await targetTab(cmd);
         const sel = requireSelector(cmd);
         const frameIds = await this.frames(cmd, id);
+        try {
+          const verdict = await trustedHover(id, sel, frameIds);
+          if (verdict === 'missing') throw new CmdError('SELECTOR_NOT_FOUND', `no element for selector: ${sel}`);
+          if (verdict === 'ok') return { ok: true };
+        } catch (err) {
+          if (err instanceof CmdError && (err.code === 'SELECTOR_NOT_FOUND' || err.code === 'POLICY_DENIED' || err.code === 'TIMEOUT')) throw err;
+        }
         const out = await execOp(id, withWait({ op: 'hover', selector: sel }), frameIds);
         if (!out.found) throw notFound(sel, out);
-        return { ok: true, frameId: out.frameId };
+        return { ok: true, frameId: out.frameId, trusted: false };
       }
       case 'scroll': {
         const id = await targetTab(cmd);
@@ -1476,9 +1817,8 @@ export class ChromeExecutor {
         const url = typeof cmd.params.url === 'string' ? cmd.params.url : await this.linkTarget(cmd);
         await this.assertAllowed(url, 'download_file');
         await requireFeaturePermission('downloads');
-        const name = sanitizeDownloadName(
-          typeof cmd.params.suggestedName === 'string' ? cmd.params.suggestedName : undefined,
-        );
+        const requestedName = typeof cmd.params.suggestedName === 'string' && cmd.params.suggestedName.trim()
+          ? cmd.params.suggestedName : undefined;
         // chrome.downloads.download follows redirects with browser credentials.
         // Refuse redirects entirely and omit cookies so a download cannot make
         // even an anonymous request to an unapproved intermediate host.
@@ -1498,6 +1838,9 @@ export class ChromeExecutor {
           await response.body?.cancel().catch(() => undefined);
           throw new CmdError('DOWNLOAD_FAILED', `download returned HTTP ${response.status}`);
         }
+        // The bytes reach Chrome as a data: URL, so Chrome cannot name the file
+        // itself: use the server's filename or the URL's last path segment.
+        const name = sanitizeDownloadName(requestedName ?? inferDownloadName(response.headers.get('content-disposition'), response.url));
         const declaredLength = Number(response.headers.get('content-length'));
         if (Number.isFinite(declaredLength) && declaredLength > MAX_DOWNLOAD_BYTES) {
           await response.body?.cancel().catch(() => undefined);
@@ -1562,9 +1905,15 @@ export class ChromeExecutor {
           throw new CmdError('SELECTOR_NOT_FOUND', `no element for selector: ${sel}`);
         }
         // Chrome refuses DOM.setFileInputFiles ("Not allowed") unless the person
-        // has switched on file access for this extension. Say how, up front.
-        if (!(await chrome.extension.isAllowedFileSchemeAccess())) throw new CmdError('POLICY_DENIED', UPLOAD_FILE_ACCESS_MESSAGE);
-        await withDebugger(id, async (t) => {
+        // has switched on file access for this extension. Without it, attach the
+        // bytes the server sent instead; only large files still need the setting.
+        const fileData = parseUploadData(cmd.params.fileData);
+        if (!(await chrome.extension.isAllowedFileSchemeAccess())) {
+          if (!fileData) throw new CmdError('POLICY_DENIED', UPLOAD_FILE_ACCESS_MESSAGE);
+          await attachUploadData(id, sel, fileData);
+          return { ok: true, via: 'bytes' };
+        }
+        try { await withDebugger(id, async (t) => {
           const doc = (await chrome.debugger.sendCommand(t, 'DOM.getDocument', { depth: 0 })) as { root?: { nodeId: number } };
           const rootId = doc.root?.nodeId;
           if (!rootId) throw new CmdError('CDP_ERROR', 'could not read the document root');
@@ -1576,7 +1925,16 @@ export class ChromeExecutor {
             if (/Not allowed/i.test(String((err as Error)?.message ?? err))) throw new CmdError('POLICY_DENIED', UPLOAD_FILE_ACCESS_MESSAGE);
             throw err;
           }
-        });
+        }); } catch (err) {
+          // Chrome refused the path route (file access, or a page Chrome will not
+          // let the debugger into): attach the bytes when the server sent them.
+          // Only those two refusals: a site or permission refusal must stand.
+          const blocked = err instanceof CmdError
+            && (err.message === UPLOAD_FILE_ACCESS_MESSAGE || err.message.includes('has put its own frame into this page'));
+          if (!fileData || !blocked) throw err;
+          await attachUploadData(id, sel, fileData);
+          return { ok: true, via: 'bytes' };
+        }
         return { ok: true };
       }
 
