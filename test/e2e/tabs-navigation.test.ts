@@ -345,10 +345,20 @@ test("navigate opens a page in a new background tab, or uses the tab it is alrea
   assert.equal(again.tabId, nav.tabId);
   assert.equal(again.openedNewTab, undefined);
   // The person's own page counts too, and is not replaced.
-  const theirs = await h.json<{ tabId: string; alreadyOpen?: boolean }>('navigate', { url: `${h.base}/form` });
+  const theirs = await h.json<{ tabId: string; alreadyOpen?: boolean; personsTab?: boolean }>('navigate', { url: `${h.base}/form` });
   assert.equal(theirs.alreadyOpen, true);
+  assert.equal(theirs.personsTab, true, "the result says the page is in the person's tab");
   assert.equal(rawId(theirs.tabId), mine);
   assert.equal(personUrl(), `${h.base}/form`);
+  // Finding the person's page does not hand it to the agent: calls without a
+  // tabId still go to the agent's own tab, and the person's tab reads by tabId.
+  assert.equal((await h.json<{ agentTab: string | null }>('chrome_status')).agentTab, nav.tabId);
+  assert.equal((await h.json<{ title: string }>('snapshot', {})).title, 'Links');
+  assert.equal((await h.json<{ title: string }>('snapshot', { tabId: theirs.tabId })).title, 'Form');
+  // The agent's tab on the same page is preferred over the person's.
+  const ownFirst = await h.json<{ tabId: string; personsTab?: boolean }>('navigate', { url: `${h.base}/links` });
+  assert.equal(ownFirst.tabId, nav.tabId);
+  assert.equal(ownFirst.personsTab, undefined);
   await closeAgentTabs();
 });
 

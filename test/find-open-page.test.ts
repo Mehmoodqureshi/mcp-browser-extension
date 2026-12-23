@@ -17,9 +17,20 @@ test('the same page matches, ignoring the #fragment and a trailing slash', () =>
   assert.equal(findOpenPage(tabs, 'https://www.youtube.com/watch?v=abc')?.tabId, 'yt');
 });
 
-test("a site's home page matches any tab on that site, with or without www", () => {
-  assert.equal(findOpenPage(tabs, 'https://youtube.com/')?.tabId, 'yt');
-  assert.equal(findOpenPage(tabs, 'https://www.youtube.com')?.tabId, 'yt');
+test("a site's home page matches only a tab on the home page, not another page on that site", () => {
+  assert.equal(findOpenPage(tabs, 'https://youtube.com/'), undefined);
+  assert.equal(findOpenPage(tabs, 'https://www.youtube.com'), undefined);
+  const home = [...tabs, { tabId: 'ythome', url: 'https://www.youtube.com/' }];
+  assert.equal(findOpenPage(home, 'https://youtube.com')?.tabId, 'ythome');
+});
+
+test("the agent's own tab wins when the same page is open twice", () => {
+  const twice = [
+    { tabId: 'person', url: 'https://example.com/docs' },
+    { tabId: 'agent', url: 'https://example.com/docs/' },
+  ];
+  assert.equal(findOpenPage(twice, 'https://example.com/docs')?.tabId, 'person');
+  assert.equal(findOpenPage(twice, 'https://example.com/docs', new Set(['agent']))?.tabId, 'agent');
 });
 
 test('a different page, query or site is not open', () => {

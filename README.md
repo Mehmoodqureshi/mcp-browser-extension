@@ -502,9 +502,12 @@ silently mis-routed. (`tab_new`, `tabs_list`, `chrome_status` are exempt.)
 > **The agent works in its own tab, not yours.** `tab_new` opens in the
 > background and that tab becomes the agent's tab: calls without a `tabId` go
 > there. `navigate` never replaces a page that is already open, yours or the
-> agent's: if the page (for a home page, the site) is already open in a tab, it
-> uses that tab as it is; otherwise it opens a new background tab. A page is
-> only loaded into an existing tab when the call names that tab's `tabId`.
+> agent's: if that exact page is already open in a tab, it uses that tab as it
+> is; otherwise it opens a new background tab. When the open page is in one of
+> your tabs, the agent is told so (`personsTab: true`) but does not take the tab
+> over: it reads it by `tabId`, and its clicks and typing keep going to its own
+> tab. A page is only loaded into an existing tab when the call names that
+> tab's `tabId`.
 > If the agent's tab is closed, later calls fail instead of acting on your
 > active tab. `tab_new` only reuses blank tabs it opened itself, never a New
 > Tab page of yours. Before the agent opens anything, reads see your active tab,
