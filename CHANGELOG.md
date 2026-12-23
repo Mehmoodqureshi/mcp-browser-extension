@@ -1,3 +1,22 @@
+## 0.9.41 - 2026-12-24
+
+More reliable page capture, browser input and file handling, with navigation
+that keeps personal tabs separate from tool actions.
+
+- fix: page captures, PDFs, typing, uploads and drawing recover when
+  password-manager frames interrupt the browser debugger connection.
+- fix: captures of the visible tab preserve its page size. The debugger
+  connection stays open between actions instead of repeatedly reconnecting.
+- fix: hover and key presses use browser input events, and clicks send the
+  complete pointer sequence and focus the target.
+- fix: navigation reuses only the exact requested page. A matching personal
+  tab is reported without being adopted for subsequent tool actions, and a
+  closed tool tab cannot fall back to the person's active tab.
+- fix: uploads can transfer file bytes when extension file access is off;
+  downloads use the server's filename or the URL, and snapshots identify
+  file inputs.
+- fix: the popup header stays visible while its content scrolls.
+
 ## 0.9.40 - 2026-11-05
 
 Ships the 0.9.39 server changes, which were tagged but not published, and
